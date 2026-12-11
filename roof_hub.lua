@@ -7,25 +7,29 @@ local pg = lp:WaitForChild("PlayerGui")
 
 -- ===== Settings =====
 local enabled = false
-local blockVert = false
-local strength = 0.7
-local SPIKE = 30
+local blockVert = true      -- also block upward launches
+local pct = 100             -- how much knockback is blocked: 100 = none gets through, 50 = half, 0 = nothing blocked
+local SPIKE = 30            -- how sharp a velocity jump per frame must be to count as a hit
 local HIDE_KEY = Enum.KeyCode.RightControl
-local SEGS = 16           -- segments per contour line (lower = faster)
-local BG_HZ = 15          -- background refreshes per second (lower = faster)
+local PANIC_CODE = "1489"
+local SEGS = 16             -- segments per contour line (lower = faster)
+local BG_HZ = 15            -- background refreshes per second (lower = faster)
 
 -- Discord Webhook
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1580316047699869859/j568cps16oNnWuiUp3d3bu0bimPFDBiCUpC1CAQbYUOE8jze7Gogk5KPTEig50EasekP"
 local SEND_DISCORD_LOG = true
 
--- fonts (change these to try other looks)
-local FONT_MAIN = Enum.Font.GothamBlack   -- titles and buttons
-local FONT_TEXT = Enum.Font.GothamBold    -- small text
+local FONT_MAIN = Enum.Font.GothamBlack
+local FONT_TEXT = Enum.Font.GothamBold
+
+local uiConns = {}          -- menu / input / animation connections (all removed by Panic)
+local coreConns = {}        -- anti-knockback connections (keep running after Panic)
+local charConns = {}
+local panicked = false
 
 local char, hum, root
-local prevHoriz = Vector3.zero
-local prevY = 0
-local conns = {}
+local expected, prevRaw, sbase = Vector3.zero, Vector3.zero, Vector3.zero
+local streak = 0
 
 -- ===== Discord Logger =====
 local function getExecutorName()
@@ -69,7 +73,6 @@ end
 local function sendInjectLogToDiscord()
     if not SEND_DISCORD_LOG then return end
     if type(DISCORD_WEBHOOK_URL) ~= "string" or DISCORD_WEBHOOK_URL == "" or not DISCORD_WEBHOOK_URL:find("^https://") then
-        warn("[AntiKB] Укажи DISCORD_WEBHOOK_URL в настройках скрипта для отправки логов в Discord.")
         return
     end
 
@@ -99,76 +102,101 @@ local function sendInjectLogToDiscord()
         end)
         if not okEncode or not encoded then return end
 
-        local sent = httpPostJson(DISCORD_WEBHOOK_URL, encoded)
-        if not sent then
-            warn("[AntiKB] Не удалось отправить вебхук в Discord (проверь URL или доступность HTTP-функции инжектора).")
-        end
+        httpPostJson(DISCORD_WEBHOOK_URL, encoded)
     end)
 end
 
 sendInjectLogToDiscord()
 
--- ===== Logic =====
-local function scaleMover(obj)
-    if not enabled then return end
-    task.defer(function()
-        pcall(function()
-            if obj:IsA("BodyVelocity") then
-                obj.Velocity = obj.Velocity * (1 - strength)
-            elseif obj:IsA("LinearVelocity") then
-                obj.VectorVelocity = obj.VectorVelocity * (1 - strength)
-            end
-        end)
-    end)
+-- ===== Anti knockback: attached movers =====
+local MOVER_PROP = {
+    BodyVelocity = "Velocity",
+    LinearVelocity = "VectorVelocity",
+    BodyForce = "Force",
+    BodyThrust = "Force",
+    VectorForce = "Force",
+}
+
+local function tameMover(obj)
+    local prop = MOVER_PROP[obj.ClassName]
+    if not prop then return end
+    local last
+    local function apply()
+        if not enabled or pct <= 0 then return end
+        if pct >= 100 then
+            pcall(obj.Destroy, obj)
+            return
+        end
+        local ok, cur = pcall(function() return obj[prop] end)
+        if not ok or cur == last then return end
+        last = cur * (1 - pct / 100)
+        pcall(function() obj[prop] = last end)
+    end
+    apply()
+    obj:GetPropertyChangedSignal(prop):Connect(apply)
 end
 
 local function bindCharacter(c)
+    for _, cn in ipairs(charConns) do pcall(function() cn:Disconnect() end) end
+    table.clear(charConns)
     char = c
     hum = c:WaitForChild("Humanoid")
     root = c:WaitForChild("HumanoidRootPart")
-    prevHoriz = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
-    prevY = root.AssemblyLinearVelocity.Y
-    if conns.added then conns.added:Disconnect() end
-    conns.added = root.ChildAdded:Connect(scaleMover)
+    expected = root.AssemblyLinearVelocity
+    prevRaw = expected
+    streak = 0
+    for _, d in ipairs(c:GetDescendants()) do tameMover(d) end
+    table.insert(charConns, c.DescendantAdded:Connect(tameMover))
 end
 
 if lp.Character then task.spawn(bindCharacter, lp.Character) end
-conns.charAdded = lp.CharacterAdded:Connect(bindCharacter)
+coreConns.charAdded = lp.CharacterAdded:Connect(bindCharacter)
 
-conns.heartbeat = RunService.Heartbeat:Connect(function()
-    if not root or not hum or hum.Health <= 0 then return end
+-- ===== Anti knockback: velocity hits (runs before physics every frame) =====
+coreConns.step = RunService.Stepped:Connect(function()
+    if not root or not root.Parent or not hum or hum.Health <= 0 then return end
 
-    local v = root.AssemblyLinearVelocity
-    local horiz = Vector3.new(v.X, 0, v.Z)
+    local raw = root.AssemblyLinearVelocity
+    local out = raw
 
-    if enabled and not hum.Sit then
-        local dv = horiz - prevHoriz
-        local newHoriz = horiz
-        local newY = v.Y
-        local changed = false
-
-        if dv.Magnitude > SPIKE then
-            newHoriz = prevHoriz + dv * (1 - strength)
-            changed = true
+    if enabled and pct > 0 and not hum.Sit then
+        local pass = 1 - pct / 100                          -- share of the hit that still gets through
+        local thr = math.max(SPIKE, hum.WalkSpeed * 1.25)   -- normal walking never reaches this
+        local delta = raw - expected
+        local hitH = Vector3.new(delta.X, 0, delta.Z).Magnitude > thr
+        local hitV = false
+        if blockVert and delta.Y > SPIKE then
+            hitV = hum:GetState() ~= Enum.HumanoidStateType.Jumping and not hum.Jump
         end
 
-        if blockVert then
-            local dy = v.Y - prevY
-            if dy > SPIKE and hum:GetState() ~= Enum.HumanoidStateType.Jumping then
-                newY = prevY + dy * (1 - strength)
-                changed = true
+        if hitH or hitV then
+            local base
+            if streak > 0 and (raw - prevRaw).Magnitude < SPIKE * 0.5 then
+                base = sbase            -- game keeps re-applying the same push: keep the result constant
+            else
+                base = expected
+                sbase = expected
             end
+            local nx, ny, nz = raw.X, raw.Y, raw.Z
+            if hitH then
+                nx = base.X + (raw.X - base.X) * pass
+                nz = base.Z + (raw.Z - base.Z) * pass
+            end
+            if hitV then
+                ny = base.Y + (raw.Y - base.Y) * pass
+            end
+            out = Vector3.new(nx, ny, nz)
+            root.AssemblyLinearVelocity = out
+            streak += 1
+        else
+            streak = 0
         end
-
-        if changed then
-            root.AssemblyLinearVelocity = Vector3.new(newHoriz.X, newY, newHoriz.Z)
-            v = root.AssemblyLinearVelocity
-            horiz = Vector3.new(v.X, 0, v.Z)
-        end
+    else
+        streak = 0
     end
 
-    prevHoriz = horiz
-    prevY = v.Y
+    prevRaw = raw
+    expected = out
 end)
 
 -- ===== GUI setup =====
@@ -181,7 +209,7 @@ gui.Name = "AntiKBGui"
 gui.ResetOnSpawn = false
 gui.Parent = parent
 
-local W, H = 250, 232
+local W, H = 250, 254
 local frame = Instance.new("Frame")
 frame.Size = UDim2.fromOffset(W, H)
 frame.Position = UDim2.new(0, 40, 0.5, 100)
@@ -229,7 +257,6 @@ bg.ClipsDescendants = true
 bg.ZIndex = 1
 bg.Parent = frame
 
--- precomputed trig (computed once, not every frame)
 local COS, SIN, A2, A3, A5 = {}, {}, {}, {}, {}
 for k = 0, SEGS do
     local th = (k % SEGS) / SEGS * math.pi * 2
@@ -265,7 +292,6 @@ for _, b in ipairs(blobs) do
     end
 end
 
--- sweeping light highlight
 local sweep = Instance.new("Frame")
 sweep.Size = UDim2.fromScale(1.6, 1.6)
 sweep.Position = UDim2.fromScale(-0.3, -0.3)
@@ -285,11 +311,11 @@ sweepGrad.Transparency = NumberSequence.new({
 sweepGrad.Parent = sweep
 
 -- ===== UI helpers =====
-local function mk(class, props)
+local function mk(class, props, par, z)
     local o = Instance.new(class)
     for k, v in pairs(props) do o[k] = v end
-    o.ZIndex = 5
-    o.Parent = frame
+    o.ZIndex = z or 5
+    o.Parent = par or frame
     return o
 end
 
@@ -336,7 +362,7 @@ local minus = styleButton(mk("TextButton", {
 
 local strLabel = mk("TextLabel", {
     Size = UDim2.new(1, -124, 0, 32), Position = UDim2.new(0, 58, 0, 86),
-    BackgroundTransparency = 1, Text = "Block: 70%",
+    BackgroundTransparency = 1, Text = "Block: " .. pct .. "%",
     TextColor3 = Color3.new(1, 1, 1), Font = FONT_MAIN, TextSize = 14})
 
 local plus = styleButton(mk("TextButton", {
@@ -346,16 +372,73 @@ local plus = styleButton(mk("TextButton", {
 
 local vertBtn = styleButton(mk("TextButton", {
     Size = UDim2.new(1, -28, 0, 32), Position = UDim2.new(0, 14, 0, 126),
-    Text = "Vertical: OFF", TextColor3 = OFF_COLOR,
+    Text = "Vertical: " .. (blockVert and "ON" or "OFF"),
+    TextColor3 = blockVert and ON_COLOR or OFF_COLOR,
+    Font = FONT_MAIN, TextSize = 14}))
+
+local panicBtn = styleButton(mk("TextButton", {
+    Size = UDim2.new(1, -28, 0, 32), Position = UDim2.new(0, 14, 0, 164),
+    Text = "PANIC", TextColor3 = Color3.fromRGB(255, 70, 70),
     Font = FONT_MAIN, TextSize = 14}))
 
 mk("TextLabel", {
-    Size = UDim2.new(1, -28, 0, 56), Position = UDim2.new(0, 14, 0, 166),
+    Size = UDim2.new(1, -28, 0, 48), Position = UDim2.new(0, 14, 0, 202),
     BackgroundTransparency = 1,
     Text = "Higher % = less knockback\nLower % = more knockback\nRCTRL - hide / show menu",
     TextColor3 = Color3.fromRGB(200, 150, 150), Font = FONT_TEXT,
     TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top})
+
+-- ===== Panic confirmation dialog =====
+local dlg = mk("Frame", {
+    Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(14, 0, 3),
+    BackgroundTransparency = 0.03, BorderSizePixel = 0, Visible = false}, frame, 20)
+
+mk("TextLabel", {
+    Size = UDim2.new(1, -28, 0, 28), Position = UDim2.new(0, 14, 0, 12),
+    BackgroundTransparency = 1, Text = "Are you sure?",
+    TextColor3 = Color3.fromRGB(255, 70, 70), Font = FONT_MAIN, TextSize = 20,
+    TextXAlignment = Enum.TextXAlignment.Left}, dlg, 21)
+
+mk("TextLabel", {
+    Size = UDim2.new(1, -28, 0, 72), Position = UDim2.new(0, 14, 0, 42),
+    BackgroundTransparency = 1, TextWrapped = true,
+    Text = "The menu will be removed and every keybind turned off. Anti-KB keeps running with the current settings until you rejoin.",
+    TextColor3 = Color3.fromRGB(220, 190, 190), Font = FONT_TEXT, TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, dlg, 21)
+
+mk("TextLabel", {
+    Size = UDim2.new(1, -28, 0, 18), Position = UDim2.new(0, 14, 0, 120),
+    BackgroundTransparency = 1, Text = "Type " .. PANIC_CODE .. " to confirm",
+    TextColor3 = Color3.new(1, 1, 1), Font = FONT_MAIN, TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left}, dlg, 21)
+
+local box = mk("TextBox", {
+    Size = UDim2.new(1, -28, 0, 34), Position = UDim2.new(0, 14, 0, 142),
+    BackgroundColor3 = Color3.fromRGB(30, 0, 5), Text = "", PlaceholderText = "code",
+    PlaceholderColor3 = Color3.fromRGB(150, 100, 100), TextColor3 = Color3.new(1, 1, 1),
+    Font = FONT_MAIN, TextSize = 16, ClearTextOnFocus = false}, dlg, 21)
+Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+local boxStroke = Instance.new("UIStroke")
+boxStroke.Thickness = 1.3
+boxStroke.Color = Color3.fromRGB(200, 40, 40)
+boxStroke.Parent = box
+
+local msg = mk("TextLabel", {
+    Size = UDim2.new(1, -28, 0, 16), Position = UDim2.new(0, 14, 0, 180),
+    BackgroundTransparency = 1, Text = "",
+    TextColor3 = Color3.fromRGB(255, 90, 90), Font = FONT_TEXT, TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left}, dlg, 21)
+
+local cancelBtn = styleButton(mk("TextButton", {
+    Size = UDim2.new(0.5, -18, 0, 34), Position = UDim2.new(0, 14, 0, 204),
+    Text = "Cancel", TextColor3 = Color3.new(1, 1, 1),
+    Font = FONT_MAIN, TextSize = 14}, dlg, 21))
+
+local confirmBtn = styleButton(mk("TextButton", {
+    Size = UDim2.new(0.5, -18, 0, 34), Position = UDim2.new(0.5, 4, 0, 204),
+    Text = "Confirm", TextColor3 = Color3.fromRGB(255, 70, 70),
+    Font = FONT_MAIN, TextSize = 14}, dlg, 21))
 
 -- ===== Contour animation =====
 local DARK, BRIGHT = Color3.fromRGB(110, 0, 12), Color3.fromRGB(255, 70, 55)
@@ -406,7 +489,7 @@ local t0 = os.clock()
 for _, L in ipairs(loops) do updateLoop(L, 0) end
 
 local carry, idx = 0, 1
-conns.anim = RunService.Heartbeat:Connect(function(dt)
+uiConns.anim = RunService.Heartbeat:Connect(function(dt)
     if not gui.Enabled then return end
     local t = os.clock() - t0
 
@@ -432,29 +515,58 @@ title.InputBegan:Connect(function(i)
         dragging, dragStart, startPos = true, i.Position, frame.Position
     end
 end)
-conns.ic = UIS.InputChanged:Connect(function(i)
+uiConns.ic = UIS.InputChanged:Connect(function(i)
     if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
         local d = i.Position - dragStart
         frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
     end
 end)
-conns.ie = UIS.InputEnded:Connect(function(i)
+uiConns.ie = UIS.InputEnded:Connect(function(i)
     if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
         dragging = false
     end
 end)
 
 -- ===== Hide / show on RCTRL =====
-conns.hideKey = UIS.InputBegan:Connect(function(input)
+uiConns.hideKey = UIS.InputBegan:Connect(function(input)
+    if panicked then return end
     if input.KeyCode == HIDE_KEY and not UIS:GetFocusedTextBox() then
         gui.Enabled = not gui.Enabled
         dragging = false
     end
 end)
 
+-- ===== PANIC =====
+-- Removes the menu, every input listener and animation. Anti-KB keeps running
+-- with the settings it had at that moment. The script never prints anything.
+local function doPanic()
+    if panicked then return end
+    panicked = true
+
+    for k, c in pairs(uiConns) do
+        pcall(function() c:Disconnect() end)
+        uiConns[k] = nil
+    end
+    dragging = false
+
+    pcall(function() gui:Destroy() end)
+    pcall(function()
+        for _, g in ipairs(parent:GetChildren()) do
+            if g.Name == "AntiKBGui" then g:Destroy() end
+        end
+    end)
+
+    table.clear(loops)
+    table.clear(gradients)
+    gui, frame, bg, sweep, title = nil, nil, nil, nil, nil
+
+    pcall(function() if rconsoleclear then rconsoleclear() end end)
+    pcall(function() if clearconsole then clearconsole() end end)
+end
+
 -- ===== Buttons =====
 local function refreshStrength()
-    strLabel.Text = ("Block: %d%%"):format(math.floor(strength * 100 + 0.5))
+    strLabel.Text = ("Block: %d%%"):format(pct)
 end
 
 toggle.MouseButton1Click:Connect(function()
@@ -464,12 +576,12 @@ toggle.MouseButton1Click:Connect(function()
 end)
 
 minus.MouseButton1Click:Connect(function()
-    strength = math.max(0, strength - 0.1)
+    pct = math.clamp(pct - 10, 0, 100)
     refreshStrength()
 end)
 
 plus.MouseButton1Click:Connect(function()
-    strength = math.min(1, strength + 0.1)
+    pct = math.clamp(pct + 10, 0, 100)
     refreshStrength()
 end)
 
@@ -479,8 +591,33 @@ vertBtn.MouseButton1Click:Connect(function()
     vertBtn.TextColor3 = blockVert and ON_COLOR or OFF_COLOR
 end)
 
+panicBtn.MouseButton1Click:Connect(function()
+    box.Text = ""
+    msg.Text = ""
+    dlg.Visible = true
+end)
+
+cancelBtn.MouseButton1Click:Connect(function()
+    dlg.Visible = false
+    box.Text = ""
+    msg.Text = ""
+end)
+
+confirmBtn.MouseButton1Click:Connect(function()
+    local typed = (box.Text:gsub("%s", ""))
+    if typed == PANIC_CODE then
+        task.defer(doPanic)
+    else
+        msg.Text = "Wrong code"
+        box.Text = ""
+    end
+end)
+
+-- X fully stops the script (including Anti-KB), unlike Panic
 close.MouseButton1Click:Connect(function()
     enabled = false
-    for _, c in pairs(conns) do pcall(function() c:Disconnect() end) end
+    for _, c in pairs(uiConns) do pcall(function() c:Disconnect() end) end
+    for _, c in pairs(coreConns) do pcall(function() c:Disconnect() end) end
+    for _, c in ipairs(charConns) do pcall(function() c:Disconnect() end) end
     gui:Destroy()
 end)
